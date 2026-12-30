@@ -1,9 +1,9 @@
-wait 500
-shot 1-start
-wheel 4
 wait 400
-shot 2-gameplay
+shot 1-title
+wheel 1
+wait 300
+shot 2-level-select
 select
-wait 200
-shot 3-paused
+wait 500
+shot 3-gameplay
 end

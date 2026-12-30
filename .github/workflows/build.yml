@@ -34,5 +34,5 @@ jobs:
       - name: Upload Y2 App Package
         uses: actions/upload-artifact@v4
         with:
-          name: tube-breaker-3d-v1.2
+          name: tube-breaker-3d-v1.3
           path: "**/*.zip"

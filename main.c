@@ -1,9 +1,9 @@
 #include "y2program.h"
 #include <math.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -16,325 +16,261 @@
 #define CY 192.0f
 #define R_NEAR 154.0f
 #define R_FAR 34.0f
+#define SAMPLE_RATE 44100
+#define MAX_LEVEL 999
 
-typedef struct {
-    int seg;
-    float z;
-    bool alive;
-    uint32_t color;
-} Target;
+typedef enum { SCREEN_TITLE, SCREEN_PLAYING, SCREEN_PAUSED, SCREEN_LEVEL_CLEAR, SCREEN_GAME_OVER } ScreenState;
+typedef struct { const char *name; uint32_t bg, bar, tunnel_line, tunnel_ring, accent, bottle_a, bottle_b, bottle_c; } LevelTheme;
+typedef struct { int seg; float z; bool alive; uint32_t color; } Target;
+typedef struct { float angle, z, vz, va; } Ball;
 
-typedef struct {
-    float angle;
-    float z;
-    float vz;
-    float va;
-} Ball;
+static const LevelTheme THEMES[] = {
+    {"BLUE",0x040A14,0x0F2544,0x162A4C,0x1E3A5F,0x38BDF8,0x38BDF8,0x60A5FA,0x93C5FD},
+    {"YELLOW",0x141004,0x3B2E08,0x4A3A0E,0x6B5414,0xFACC15,0xFACC15,0xF59E0B,0xFDE047},
+    {"GREEN",0x04140A,0x0A361C,0x104726,0x166534,0x22C55E,0x22C55E,0x4ADE80,0x86EFAC},
+    {"CYAN",0x041214,0x0A3238,0x10454D,0x155E75,0x06B6D4,0x06B6D4,0x22D3EE,0x67E8F9},
+    {"VIOLET",0x0E0618,0x261042,0x341759,0x4C1D95,0xA855F7,0xA855F7,0xC084FC,0xE879F9},
+    {"CORAL",0x16060A,0x3D101B,0x521625,0x7F1D1D,0xFB7185,0xFB7185,0xF43F5E,0xFDA4AF}
+};
+#define NUM_THEMES ((int)(sizeof(THEMES) / sizeof(THEMES[0])))
 
 static Target targets[MAX_TARGETS];
 static Ball ball;
+static ScreenState state = SCREEN_TITLE;
 static float paddle_angle = (float)(M_PI * 1.5);
-static int score = 0;
-static int highscore = 0;
-static int lives = 3;
-static int level = 1;
-static bool paused = false;
-static bool game_over = false;
-static bool level_clear = false;
+static int selected_start_level = 1, score = 0, highscore = 0, lives = 3, level = 1;
+static y2_sound *snd = NULL;
+static bool sound_enabled = true;
+static int sfx_timer = 0;
+static float sfx_freq = 0.0f;
+static uint64_t audio_sample_idx = 0;
 
+static const float custom_melody[] = {
+    /* BEGIN CUSTOM MELODY: replace this 0.0f with notes in Hz; use 0.0f for rests. */
+        349.23f, 0.0f,    415.30f, 466.16f, 523.25f, 523.25f, 466.16f, 415.30f,
+    349.23f, 0.0f,    311.13f, 349.23f, 415.30f, 0.0f,    0.0f,    0.0f,
+    523.25f, 0.0f,    622.25f, 698.46f, 622.25f, 523.25f, 466.16f, 415.30f,
+    466.16f, 523.25f, 415.30f, 349.23f, 349.23f, 0.0f,    0.0f,    0.0f
+    /* END CUSTOM MELODY */
+};
+
+static const LevelTheme *current_theme(int lvl) {
+    return &THEMES[(lvl - 1) % NUM_THEMES];
+}
+static void trigger_sfx(float freq, int samples) { sfx_freq = freq; sfx_timer = samples; }
+static void close_audio(void) { if (snd) { y2_sound_close(snd); snd = NULL; } }
+static void pump_audio(y2_program *p) {
+    if (!sound_enabled || !y2_lit(p) || state == SCREEN_PAUSED) { close_audio(); return; }
+    if (!snd) snd = y2_sound_open(p, SAMPLE_RATE, 2);
+    if (!snd) return;
+
+    static const float lead_notes[16] = {
+        329.63f, 0.0f, 392.00f, 440.00f, 493.88f, 0.0f, 440.00f, 392.00f,
+        329.63f, 392.00f, 493.88f, 587.33f, 659.25f, 0.0f, 587.33f, 493.88f
+    };
+    static const float bass_notes[16] = {
+        82.41f, 82.41f, 164.81f, 82.41f, 98.00f, 98.00f, 196.00f, 98.00f,
+        110.00f, 110.00f, 220.00f, 110.00f, 123.47f, 123.47f, 246.94f, 123.47f
+    };
+    int music_level = state == SCREEN_TITLE ? selected_start_level : level;
+    const int melody_steps = music_level >= 100
+        ? (int)(sizeof(custom_melody) / sizeof(custom_melody[0]))
+        : 16;
+    const float bpm = music_level >= 100 ? 124.0f : 132.0f;
+    const int samples_per_step = (int)((SAMPLE_RATE * 60.0f) / (bpm * 4.0f));
+    int16_t buf[2048];
+    for (int i = 0; i < 1024; i++) {
+        uint64_t t = audio_sample_idx++;
+        int step = (int)((t / (uint64_t)samples_per_step) % (uint64_t)melody_steps);
+        float time_s = (float)t / SAMPLE_RATE;
+        float env = 1.0f - ((float)(t % (uint64_t)samples_per_step) / samples_per_step) * 0.45f;
+        float lead_freq = music_level >= 100 ? custom_melody[step] : lead_notes[step];
+        float bass_freq = bass_notes[step % 16];
+        if (music_level >= 100) bass_freq *= 0.5f;
+        float music = 0.0f;
+        if (lead_freq > 0.0f) {
+            float phase = fmodf(time_s * lead_freq, 1.0f);
+            music += (phase < 0.5f ? 1.0f : -1.0f) * 0.10f * env;
+        }
+        music += sinf(2.0f * (float)M_PI * bass_freq * time_s) * 0.10f;
+        float sfx = 0.0f;
+        if (sfx_timer > 0) {
+            float phase = fmodf(time_s * sfx_freq, 1.0f);
+            sfx = (phase < 0.5f ? 1.0f : -1.0f) * 0.18f;
+            sfx_timer--;
+        }
+        float sample = music + sfx;
+        if (sample > 0.95f) sample = 0.95f;
+        if (sample < -0.95f) sample = -0.95f;
+        buf[i * 2] = buf[i * 2 + 1] = (int16_t)(sample * 16000.0f);
+    }
+    if (y2_sound_write(snd, buf, 1024) < 0) close_audio();
+}
 static void draw_centered_text(y2_program *p, int y, const char *text, uint32_t color, y2_size size) {
-    int w = y2_text_width(text, size);
-    int x = (480 - w) / 2;
+    int x = (480 - y2_text_width(text, size)) / 2;
     if (x < 4) x = 4;
     y2_text_sized(p, x, y, text, color, size);
 }
-
 static void load_highscore(y2_program *p) {
-    size_t sz = 0;
-    char *data = y2_load(p, "highscore.txt", &sz);
-    if (data) {
-        highscore = atoi(data);
-        free(data);
-    }
+    size_t sz = 0; char *data = y2_load(p, "highscore.txt", &sz);
+    if (data) { highscore = atoi(data); free(data); }
 }
-
 static void save_highscore(y2_program *p) {
     if (score > highscore) highscore = score;
-    char buf[32];
-    int len = snprintf(buf, sizeof(buf), "%d", highscore);
+    char buf[32]; int len = snprintf(buf, sizeof(buf), "%d", highscore);
     if (len > 0) y2_save(p, "highscore.txt", buf, (size_t)len);
 }
-
 static int count_remaining_targets(void) {
-    int count = 0;
-    for (int i = 0; i < MAX_TARGETS; i++) {
-        if (targets[i].alive) count++;
-    }
-    return count;
+    int n = 0; for (int i = 0; i < MAX_TARGETS; i++) if (targets[i].alive) n++;
+    return n;
 }
-
 static void init_level(void) {
-    static const uint32_t ring_colors[RINGS] = { 0xEF4444, 0x38BDF8, 0x22C55E };
+    const LevelTheme *th = current_theme(level);
+    const uint32_t colors[RINGS] = {th->bottle_a, th->bottle_b, th->bottle_c};
     int idx = 0;
-    for (int r = 0; r < RINGS; r++) {
-        for (int s = 0; s < SEGMENTS; s++) {
-            targets[idx].seg = s;
-            targets[idx].z = 0.68f + r * 0.095f;
-            if (level == 1) {
-                targets[idx].alive = (r == 0 && s % 2 == 0) || (r == 1 && s % 2 == 1);
-            } else if (level == 2) {
-                targets[idx].alive = ((s + r) % 2 == 0);
-            } else {
-                targets[idx].alive = true;
-            }
-            targets[idx].color = ring_colors[r];
-            idx++;
+    for (int r = 0; r < RINGS; r++) for (int s = 0; s < SEGMENTS; s++) {
+        targets[idx].seg = s; targets[idx].z = 0.68f + r * 0.095f;
+        if (level == 1) targets[idx].alive = (r == 0 && s % 2 == 0) || (r == 1 && s % 2 == 1);
+        else if (level == 2) targets[idx].alive = ((s + r) % 2 == 0);
+        else {
+            int pat = level % 4;
+            if (pat == 0) targets[idx].alive = true;
+            else if (pat == 1) targets[idx].alive = (s % 2 == 0) || (r == 1);
+            else if (pat == 2) targets[idx].alive = ((s + r) % 3 != 0);
+            else targets[idx].alive = (r != 1) || (s % 2 == 1);
         }
+        targets[idx].color = colors[r]; idx++;
     }
 }
-
 static void reset_ball(void) {
-    ball.angle = paddle_angle;
-    ball.z = 0.14f;
-    ball.vz = 0.48f + (level - 1) * 0.04f;
-    ball.va = 0.95f;
+    ball.angle = paddle_angle; ball.z = 0.14f;
+    float bonus = (level - 1) * 0.025f; if (bonus > 0.55f) bonus = 0.55f;
+    ball.vz = 0.48f + bonus; ball.va = 0.95f;
 }
-
-static void reset_game(void) {
-    score = 0;
-    lives = 3;
-    level = 1;
-    game_over = false;
-    level_clear = false;
-    paused = false;
-    init_level();
-    reset_ball();
+static void start_at_level(int start_lvl) {
+    if (start_lvl < 1) start_lvl = 1; if (start_lvl > MAX_LEVEL) start_lvl = MAX_LEVEL;
+    score = 0; lives = 3; level = start_lvl; state = SCREEN_PLAYING;
+    init_level(); reset_ball();
 }
-
 static void project(float angle, float z, float *ox, float *oy) {
     float r = R_NEAR * (1.0f - z) + R_FAR * z;
-    *ox = CX + cosf(angle) * r;
-    *oy = CY + sinf(angle) * r;
+    *ox = CX + cosf(angle) * r; *oy = CY + sinf(angle) * r;
 }
-
 static float wrap_angle(float a) {
     const float two_pi = (float)(2.0 * M_PI);
-    while (a < 0.0f) a += two_pi;
-    while (a >= two_pi) a -= two_pi;
+    while (a < 0.0f) a += two_pi; while (a >= two_pi) a -= two_pi;
     return a;
 }
-
-static float angle_diff(float a, float b) {
-    return atan2f(sinf(a - b), cosf(a - b));
-}
-
+static float angle_diff(float a, float b) { return atan2f(sinf(a - b), cosf(a - b)); }
 static void update_game(y2_program *p, float dt) {
-    if (paused || game_over || level_clear) return;
-
-    ball.z += ball.vz * dt;
-    ball.angle = wrap_angle(ball.angle + ball.va * dt);
-
-    if (ball.z >= 0.98f) {
-        ball.z = 0.98f;
-        ball.vz = -fabsf(ball.vz);
-    }
-
+    if (state != SCREEN_PLAYING) return;
+    ball.z += ball.vz * dt; ball.angle = wrap_angle(ball.angle + ball.va * dt);
+    if (ball.z >= 0.98f) { ball.z = 0.98f; ball.vz = -fabsf(ball.vz); trigger_sfx(320.0f, 1800); }
     float seg_angle = (float)(2.0 * M_PI) / SEGMENTS;
     int ball_seg = (int)(ball.angle / seg_angle) % SEGMENTS;
-
-    for (int i = 0; i < MAX_TARGETS; i++) {
-        if (!targets[i].alive) continue;
-        if (targets[i].seg == ball_seg && fabsf(ball.z - targets[i].z) < 0.042f) {
-            targets[i].alive = false;
-            ball.vz = -ball.vz;
-            score += 100;
-            if (score > highscore) highscore = score;
-            break;
-        }
+    for (int i = 0; i < MAX_TARGETS; i++) if (targets[i].alive && targets[i].seg == ball_seg && fabsf(ball.z - targets[i].z) < 0.042f) {
+        targets[i].alive = false; ball.vz = -ball.vz; score += 100;
+        if (score > highscore) highscore = score;
+        trigger_sfx(780.0f, 2600); break;
     }
-
-    if (count_remaining_targets() == 0) {
-        level_clear = true;
-        save_highscore(p);
-        return;
-    }
-
+    if (count_remaining_targets() == 0) { state = SCREEN_LEVEL_CLEAR; trigger_sfx(1046.5f, 5000); save_highscore(p); return; }
     if (ball.z <= 0.07f) {
         float diff = angle_diff(ball.angle, paddle_angle);
         if (fabsf(diff) <= 0.48f) {
-            ball.z = 0.07f;
-            ball.vz = fabsf(ball.vz);
-            ball.va += diff * 2.2f;
-            if (ball.va > 3.0f) ball.va = 3.0f;
-            if (ball.va < -3.0f) ball.va = -3.0f;
+            ball.z = 0.07f; ball.vz = fabsf(ball.vz); ball.va += diff * 2.2f;
+            if (ball.va > 3.0f) ball.va = 3.0f; if (ball.va < -3.0f) ball.va = -3.0f;
+            trigger_sfx(520.0f, 2000);
         } else if (ball.z <= 0.0f) {
-            lives--;
-            if (lives <= 0) {
-                lives = 0;
-                game_over = true;
-                save_highscore(p);
-            } else {
-                reset_ball();
-            }
+            lives--; trigger_sfx(160.0f, 6000);
+            if (lives <= 0) { lives = 0; state = SCREEN_GAME_OVER; save_highscore(p); }
+            else reset_ball();
         }
     }
 }
-
 static void draw_bottle(y2_program *p, int seg, float z, uint32_t color) {
-    float seg_angle = (float)(2.0 * M_PI) / SEGMENTS;
-    float mid_a = (seg + 0.5f) * seg_angle;
-    float bx, by;
-    project(mid_a, z, &bx, &by);
-
-    float scale = 1.0f - z * 0.65f;
-    float dx = cosf(mid_a), dy = sinf(mid_a);
-    float px = -dy, py = dx;
-
-    float half_w = 8.5f * scale;
-    float body_len = 11.0f * scale;
-    float neck_len = 5.0f * scale;
-
-    y2_line(p,
-            bx - px * half_w, by - py * half_w,
-            bx + px * half_w, by + py * half_w,
-            body_len, color);
-
-    y2_line(p,
-            bx - dx * (body_len * 0.42f), by - dy * (body_len * 0.42f),
-            bx - dx * (body_len * 0.42f + neck_len), by - dy * (body_len * 0.42f + neck_len),
-            4.2f * scale, 0xE2E8F0);
+    float a = (seg + 0.5f) * (float)(2.0 * M_PI) / SEGMENTS, bx, by;
+    project(a, z, &bx, &by);
+    float scale = 1.0f - z * 0.65f, dx = cosf(a), dy = sinf(a), px = -dy, py = dx;
+    float w = 8.5f * scale, len = 11.0f * scale, neck = 5.0f * scale;
+    y2_line(p, bx-px*w, by-py*w, bx+px*w, by+py*w, len, color);
+    y2_line(p, bx-dx*(len*.42f), by-dy*(len*.42f), bx-dx*(len*.42f+neck), by-dy*(len*.42f+neck), 4.2f*scale, 0xE2E8F0);
 }
-
+static void draw_tunnel_bg(y2_program *p, const LevelTheme *th) {
+    y2_fill(p, 0, 0, 480, 360, th->bg);
+    for (int s=0; s<SEGMENTS; s++) {
+        float a=(float)s*(float)(2.0*M_PI)/SEGMENTS, x0,y0,x1,y1;
+        project(a,0,&x0,&y0); project(a,1,&x1,&y1); y2_line(p,x0,y0,x1,y1,1.0f,th->tunnel_line);
+    }
+    const float rz[5]={0,.25f,.5f,.75f,1};
+    for (int i=0; i<5; i++) y2_ring(p,CX,CY,R_NEAR*(1-rz[i])+R_FAR*rz[i],1,th->tunnel_ring);
+}
+static void draw_title_screen(y2_program *p) {
+    const LevelTheme *th=current_theme(selected_start_level); draw_tunnel_bg(p,th);
+    y2_shade(p,36,48,408,250,0xDD08101E); y2_line(p,36,48,444,48,2,th->accent); y2_line(p,36,298,444,298,2,th->accent);
+    draw_centered_text(p,68,"TUBE BREAKER 3D",th->accent,Y2_LARGE);
+    char buf[80]; snprintf(buf,sizeof(buf),"HIGHSCORE: %d",highscore); draw_centered_text(p,114,buf,0xCBD5E1,Y2_SMALL);
+    snprintf(buf,sizeof(buf),"< START LEVEL %d (%s) >",selected_start_level,th->name); draw_centered_text(p,160,buf,0xFFFFFF,Y2_NORMAL);
+    draw_centered_text(p,194,"Wheel: Level | Next/Prev: +/-10",0x94A3B8,Y2_SMALL);
+    snprintf(buf,sizeof(buf),"Play/Pause: Sound %s",sound_enabled?"ON":"OFF"); draw_centered_text(p,224,buf,0x94A3B8,Y2_SMALL);
+    snprintf(buf,sizeof(buf),"NOW PLAYING: %s",selected_start_level>=100?"FIRE BY 57":"ARCADE SYNTH");
+    y2_text_sized(p,480-y2_text_width(buf,Y2_SMALL)-8,8,buf,th->accent,Y2_SMALL);
+    draw_centered_text(p,258,"Press Select to Start",th->accent,Y2_NORMAL); y2_present(p);
+}
 static void draw_frame(y2_program *p) {
-    y2_fill(p, 0, 0, 480, 360, 0x040A14);
-
-    /* Obere Y2 Statusleiste */
-    y2_fill(p, 0, 0, 480, 26, 0x0F2544);
-    y2_fill(p, 0, 25, 480, 1, 0x1E3A5F);
-
-    char hud[96];
-    snprintf(hud, sizeof(hud), "TUBE BREAKER  LVL %d  PTS %d  HI %d", level, score, highscore);
-    y2_text_sized(p, 8, 5, hud, 0x38BDF8, Y2_SMALL);
-
-    char balls_txt[24];
-    snprintf(balls_txt, sizeof(balls_txt), "BALLS:%d", lives);
-    int bw = y2_text_width(balls_txt, Y2_SMALL);
-    y2_text_sized(p, 472 - bw, 5, balls_txt, 0xF0F4F8, Y2_SMALL);
-
-    /* 3D-Tunnel-Linien */
-    for (int s = 0; s < SEGMENTS; s++) {
-        float a = (float)s * (float)(2.0 * M_PI) / SEGMENTS;
-        float x0, y0, x1, y1;
-        project(a, 0.0f, &x0, &y0);
-        project(a, 1.0f, &x1, &y1);
-        y2_line(p, x0, y0, x1, y1, 1.0f, 0x162A4C);
+    if (state==SCREEN_TITLE) { draw_title_screen(p); return; }
+    const LevelTheme *th=current_theme(level); draw_tunnel_bg(p,th);
+    y2_fill(p,0,0,480,26,th->bar); y2_fill(p,0,25,480,1,th->accent);
+    char hud[96]; snprintf(hud,sizeof(hud),"TUBE BREAKER LVL %d PTS %d HI %d",level,score,highscore);
+    y2_text_sized(p,8,5,hud,th->accent,Y2_SMALL);
+    char track[40]; snprintf(track,sizeof(track),"NOW PLAYING: %s",level>=100?"FIRE BY 57":"ARCADE SYNTH");
+    y2_text_sized(p,480-y2_text_width(track,Y2_SMALL)-8,5,track,th->accent,Y2_SMALL);
+    char lives_txt[24]; snprintf(lives_txt,sizeof(lives_txt),"BALLS:%d",lives);
+    y2_text_sized(p,472-y2_text_width(lives_txt,Y2_SMALL),15,lives_txt,0xF0F4F8,Y2_SMALL);
+    for (int i=0;i<MAX_TARGETS;i++) if (targets[i].alive) draw_bottle(p,targets[i].seg,targets[i].z,targets[i].color);
+    for (int i=0;i<8;i++) {
+        float a0=paddle_angle-.42f+.84f*i/8, a1=paddle_angle-.42f+.84f*(i+1)/8;
+        y2_line(p,CX+cosf(a0)*(R_NEAR-4),CY+sinf(a0)*(R_NEAR-4),CX+cosf(a1)*(R_NEAR-4),CY+sinf(a1)*(R_NEAR-4),11,0xEF4444);
     }
-
-    const float rings_z[5] = { 0.0f, 0.25f, 0.50f, 0.75f, 1.0f };
-    for (int r = 0; r < 5; r++) {
-        float rad = R_NEAR * (1.0f - rings_z[r]) + R_FAR * rings_z[r];
-        y2_ring(p, CX, CY, rad, 1.0f, 0x1E3A5F);
+    float bx,by; project(ball.angle,ball.z,&bx,&by); float br=10.5f*(1-ball.z*.65f);
+    if (br<3.5f) br=3.5f; y2_disc(p,bx,by,br,0xFFFFFF);
+    if (state==SCREEN_GAME_OVER || state==SCREEN_LEVEL_CLEAR || state==SCREEN_PAUSED) {
+        y2_shade(p,40,128,400,122,0xE60A192F); y2_line(p,40,128,440,128,2,th->accent); y2_line(p,40,250,440,250,2,th->accent);
+        if (state==SCREEN_GAME_OVER) { draw_centered_text(p,146,"GAME OVER",0xEF4444,Y2_LARGE); draw_centered_text(p,206,"Select: Retry | Back: Menu",0xF0F4F8,Y2_SMALL); }
+        else if (state==SCREEN_LEVEL_CLEAR) { char msg[32]; snprintf(msg,sizeof(msg),"LEVEL %d CLEAR!",level); draw_centered_text(p,146,msg,0x22C55E,Y2_LARGE); draw_centered_text(p,206,"Press Select for next level",0xF0F4F8,Y2_SMALL); }
+        else { draw_centered_text(p,146,"PAUSED",th->accent,Y2_LARGE); draw_centered_text(p,206,"Select: Resume | Back: Menu",0xF0F4F8,Y2_SMALL); }
     }
-
-    /* Flaschen in der Tiefe */
-    for (int i = 0; i < MAX_TARGETS; i++) {
-        if (targets[i].alive) {
-            draw_bottle(p, targets[i].seg, targets[i].z, targets[i].color);
-        }
-    }
-
-    /* Rotes Click-Wheel-Paddle */
-    const int arc_steps = 8;
-    float arc_half = 0.42f;
-    for (int i = 0; i < arc_steps; i++) {
-        float a0 = paddle_angle - arc_half + (2.0f * arc_half * i) / arc_steps;
-        float a1 = paddle_angle - arc_half + (2.0f * arc_half * (i + 1)) / arc_steps;
-        float x0 = CX + cosf(a0) * (R_NEAR - 4.0f);
-        float y0 = CY + sinf(a0) * (R_NEAR - 4.0f);
-        float x1 = CX + cosf(a1) * (R_NEAR - 4.0f);
-        float y1 = CY + sinf(a1) * (R_NEAR - 4.0f);
-        y2_line(p, x0, y0, x1, y1, 11.0f, 0xEF4444);
-    }
-
-    /* 3D-Ball */
-    float bx, by;
-    project(ball.angle, ball.z, &bx, &by);
-    float br = 10.5f * (1.0f - ball.z * 0.65f);
-    if (br < 3.5f) br = 3.5f;
-    y2_disc(p, bx, by, br, 0xFFFFFF);
-
-    /* Pixelgenau zentrierte Overlays für Game Over, Level Clear & Pause */
-    if (game_over || level_clear || paused) {
-        y2_shade(p, 40, 128, 400, 122, 0xE60A192F);
-        y2_line(p, 40, 128, 440, 128, 2.0f, 0x38BDF8);
-        y2_line(p, 40, 250, 440, 250, 2.0f, 0x38BDF8);
-
-        if (game_over) {
-            draw_centered_text(p, 146, "GAME OVER", 0xEF4444, Y2_LARGE);
-            draw_centered_text(p, 206, "Press Select to restart", 0xF0F4F8, Y2_SMALL);
-        } else if (level_clear) {
-            char msg[32];
-            snprintf(msg, sizeof(msg), "LEVEL %d CLEAR!", level);
-            draw_centered_text(p, 146, msg, 0x22C55E, Y2_LARGE);
-            draw_centered_text(p, 206, "Press Select for next level", 0xF0F4F8, Y2_SMALL);
-        } else {
-            draw_centered_text(p, 146, "PAUSED", 0x38BDF8, Y2_LARGE);
-            draw_centered_text(p, 206, "Press Select to resume", 0xF0F4F8, Y2_SMALL);
-        }
-    }
-
     y2_present(p);
 }
-
 int main(void) {
-    y2_program *p = y2_open();
-    if (!p) return 1;
-
-    load_highscore(p);
-    reset_game();
-    draw_frame(p);
-
-    int64_t last_ms = y2_ms();
-
+    y2_program *p=y2_open(); if (!p) return 1;
+    load_highscore(p); draw_frame(p); int64_t last_ms=y2_ms();
     for (;;) {
-        y2_event e = y2_wait(p, y2_lit(p) ? 16 : -1);
-        if (e.kind == Y2_END) break;
-
-        if (e.kind == Y2_PRESSED) {
-            if (e.button == Y2_BACK) {
-                break;
-            } else if (e.button == Y2_WHEEL_ON || e.button == Y2_NEXT) {
-                paddle_angle = wrap_angle(paddle_angle + 0.19f);
-            } else if (e.button == Y2_WHEEL_BACK || e.button == Y2_PREVIOUS) {
-                paddle_angle = wrap_angle(paddle_angle - 0.19f);
-            } else if (e.button == Y2_SELECT || e.button == Y2_PLAY) {
-                if (game_over) {
-                    reset_game();
-                } else if (level_clear) {
-                    level++;
-                    level_clear = false;
-                    init_level();
-                    reset_ball();
-                } else {
-                    paused = !paused;
-                }
+        y2_event e=y2_wait(p,y2_lit(p)?16:-1); if (e.kind==Y2_END) break;
+        if (e.kind==Y2_PRESSED) {
+            if (state==SCREEN_TITLE) {
+                if (e.button==Y2_BACK) break;
+                else if (e.button==Y2_WHEEL_ON && selected_start_level<MAX_LEVEL) selected_start_level++;
+                else if (e.button==Y2_WHEEL_BACK && selected_start_level>1) selected_start_level--;
+                else if (e.button==Y2_NEXT) { selected_start_level+=10; if(selected_start_level>MAX_LEVEL) selected_start_level=MAX_LEVEL; }
+                else if (e.button==Y2_PREVIOUS) { selected_start_level-=10; if(selected_start_level<1) selected_start_level=1; }
+                else if (e.button==Y2_PLAY) { sound_enabled=!sound_enabled; if(!sound_enabled) close_audio(); }
+                else if (e.button==Y2_SELECT) start_at_level(selected_start_level);
+            } else if (e.button==Y2_BACK) {
+                if(state==SCREEN_PLAYING) state=SCREEN_PAUSED;
+                else { selected_start_level=level; state=SCREEN_TITLE; close_audio(); }
+            } else if ((e.button==Y2_WHEEL_ON || e.button==Y2_NEXT) && state==SCREEN_PLAYING) paddle_angle=wrap_angle(paddle_angle+.19f);
+            else if ((e.button==Y2_WHEEL_BACK || e.button==Y2_PREVIOUS) && state==SCREEN_PLAYING) paddle_angle=wrap_angle(paddle_angle-.19f);
+            else if (e.button==Y2_SELECT || e.button==Y2_PLAY) {
+                if(state==SCREEN_GAME_OVER) start_at_level(level);
+                else if(state==SCREEN_LEVEL_CLEAR) { level++; if(level>MAX_LEVEL) level=MAX_LEVEL; state=SCREEN_PLAYING; init_level(); reset_ball(); }
+                else if(state==SCREEN_PAUSED) state=SCREEN_PLAYING;
+                else state=SCREEN_PAUSED;
             }
         }
-
-        if (e.kind == Y2_NOTHING || e.kind == Y2_REDRAW) {
-            int64_t now = y2_ms();
-            float dt = (float)(now - last_ms) / 1000.0f;
-            if (dt > 0.05f) dt = 0.05f;
-            last_ms = now;
-
-            if (y2_lit(p)) {
-                update_game(p, dt);
-                draw_frame(p);
-            }
+        if(e.kind==Y2_NOTHING || e.kind==Y2_REDRAW) {
+            int64_t now=y2_ms(); float dt=(float)(now-last_ms)/1000.0f; if(dt>.05f) dt=.05f; last_ms=now;
+            if(y2_lit(p)) { pump_audio(p); update_game(p,dt); draw_frame(p); } else close_audio();
         }
     }
-
-    save_highscore(p);
-    y2_close(p);
-    return 0;
+    close_audio(); save_highscore(p); y2_close(p); return 0;
 }
