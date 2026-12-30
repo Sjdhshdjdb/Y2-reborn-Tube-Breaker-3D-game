@@ -212,8 +212,6 @@ static void draw_title_screen(y2_program *p) {
     snprintf(buf,sizeof(buf),"< START LEVEL %d (%s) >",selected_start_level,th->name); draw_centered_text(p,160,buf,0xFFFFFF,Y2_NORMAL);
     draw_centered_text(p,194,"Wheel: Level | Next/Prev: +/-10",0x94A3B8,Y2_SMALL);
     snprintf(buf,sizeof(buf),"Play/Pause: Sound %s",sound_enabled?"ON":"OFF"); draw_centered_text(p,224,buf,0x94A3B8,Y2_SMALL);
-    snprintf(buf,sizeof(buf),"NOW PLAYING: %s",selected_start_level>=100?"FIRE BY 57":"ARCADE SYNTH");
-    y2_text_sized(p,480-y2_text_width(buf,Y2_SMALL)-8,8,buf,th->accent,Y2_SMALL);
     draw_centered_text(p,258,"Press Select to Start",th->accent,Y2_NORMAL); y2_present(p);
 }
 static void draw_frame(y2_program *p) {
@@ -222,8 +220,6 @@ static void draw_frame(y2_program *p) {
     y2_fill(p,0,0,480,26,th->bar); y2_fill(p,0,25,480,1,th->accent);
     char hud[96]; snprintf(hud,sizeof(hud),"TUBE BREAKER LVL %d PTS %d HI %d",level,score,highscore);
     y2_text_sized(p,8,5,hud,th->accent,Y2_SMALL);
-    char track[40]; snprintf(track,sizeof(track),"NOW PLAYING: %s",level>=100?"FIRE BY 57":"ARCADE SYNTH");
-    y2_text_sized(p,480-y2_text_width(track,Y2_SMALL)-8,5,track,th->accent,Y2_SMALL);
     char lives_txt[24]; snprintf(lives_txt,sizeof(lives_txt),"BALLS:%d",lives);
     y2_text_sized(p,472-y2_text_width(lives_txt,Y2_SMALL),15,lives_txt,0xF0F4F8,Y2_SMALL);
     for (int i=0;i<MAX_TARGETS;i++) if (targets[i].alive) draw_bottle(p,targets[i].seg,targets[i].z,targets[i].color);
