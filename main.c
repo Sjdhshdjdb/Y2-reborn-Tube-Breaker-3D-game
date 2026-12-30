@@ -43,6 +43,7 @@ static y2_sound *snd = NULL;
 static bool sound_enabled = true;
 static int sfx_timer = 0;
 static float sfx_freq = 0.0f;
+static uint64_t audio_sample_idx = 0;
 
 static const LevelTheme *current_theme(int lvl) {
     return &THEMES[(lvl - 1) % NUM_THEMES];
@@ -50,17 +51,48 @@ static const LevelTheme *current_theme(int lvl) {
 static void trigger_sfx(float freq, int samples) { sfx_freq = freq; sfx_timer = samples; }
 static void close_audio(void) { if (snd) { y2_sound_close(snd); snd = NULL; } }
 static void pump_audio(y2_program *p) {
-    if (!sound_enabled || !y2_lit(p) || state == SCREEN_PAUSED || state == SCREEN_TITLE) { close_audio(); return; }
+    if (!sound_enabled || !y2_lit(p) || state == SCREEN_PAUSED) { close_audio(); return; }
     if (!snd) snd = y2_sound_open(p, SAMPLE_RATE, 2);
     if (!snd) return;
+
+    static const float lead_notes[16] = {
+        329.63f, 0.0f, 392.00f, 440.00f, 493.88f, 0.0f, 440.00f, 392.00f,
+        329.63f, 392.00f, 493.88f, 587.33f, 659.25f, 0.0f, 587.33f, 493.88f
+    };
+    static const float bass_notes[16] = {
+        82.41f, 82.41f, 164.81f, 82.41f, 98.00f, 98.00f, 196.00f, 98.00f,
+        110.00f, 110.00f, 220.00f, 110.00f, 123.47f, 123.47f, 246.94f, 123.47f
+    };
+    int music_level = state == SCREEN_TITLE ? selected_start_level : level;
+    const float bpm = music_level >= 100 ? 124.0f : 132.0f;
+    const int samples_per_step = (int)((SAMPLE_RATE * 60.0f) / (bpm * 4.0f));
     int16_t buf[2048];
     for (int i = 0; i < 1024; i++) {
-        float sample = 0.0f;
+        uint64_t t = audio_sample_idx++;
+        int step = (int)((t / (uint64_t)samples_per_step) % 16);
+        float time_s = (float)t / SAMPLE_RATE;
+        float env = 1.0f - ((float)(t % (uint64_t)samples_per_step) / samples_per_step) * 0.45f;
+        float lead_freq = lead_notes[step];
+        float bass_freq = bass_notes[step];
+        if (music_level >= 100) {
+            if (lead_freq > 0.0f) lead_freq *= 1.5f;
+            bass_freq *= 0.5f;
+        }
+        float music = 0.0f;
+        if (lead_freq > 0.0f) {
+            float phase = fmodf(time_s * lead_freq, 1.0f);
+            music += (phase < 0.5f ? 1.0f : -1.0f) * 0.10f * env;
+        }
+        music += sinf(2.0f * (float)M_PI * bass_freq * time_s) * 0.10f;
+        float sfx = 0.0f;
         if (sfx_timer > 0) {
-            float phase = fmodf((float)i * sfx_freq / SAMPLE_RATE, 1.0f);
-            sample = (phase < 0.5f ? 1.0f : -1.0f) * 0.18f;
+            float phase = fmodf(time_s * sfx_freq, 1.0f);
+            sfx = (phase < 0.5f ? 1.0f : -1.0f) * 0.18f;
             sfx_timer--;
         }
+        float sample = music + sfx;
+        if (sample > 0.95f) sample = 0.95f;
+        if (sample < -0.95f) sample = -0.95f;
         buf[i * 2] = buf[i * 2 + 1] = (int16_t)(sample * 16000.0f);
     }
     if (y2_sound_write(snd, buf, 1024) < 0) close_audio();
@@ -171,6 +203,8 @@ static void draw_title_screen(y2_program *p) {
     snprintf(buf,sizeof(buf),"< START LEVEL %d (%s) >",selected_start_level,th->name); draw_centered_text(p,160,buf,0xFFFFFF,Y2_NORMAL);
     draw_centered_text(p,194,"Wheel: Level | Next/Prev: +/-10",0x94A3B8,Y2_SMALL);
     snprintf(buf,sizeof(buf),"Play/Pause: Sound %s",sound_enabled?"ON":"OFF"); draw_centered_text(p,224,buf,0x94A3B8,Y2_SMALL);
+    snprintf(buf,sizeof(buf),"NOW PLAYING: %s",selected_start_level>=100?"FIRE BY 57":"ARCADE SYNTH");
+    y2_text_sized(p,480-y2_text_width(buf,Y2_SMALL)-8,8,buf,th->accent,Y2_SMALL);
     draw_centered_text(p,258,"Press Select to Start",th->accent,Y2_NORMAL); y2_present(p);
 }
 static void draw_frame(y2_program *p) {
@@ -179,8 +213,10 @@ static void draw_frame(y2_program *p) {
     y2_fill(p,0,0,480,26,th->bar); y2_fill(p,0,25,480,1,th->accent);
     char hud[96]; snprintf(hud,sizeof(hud),"TUBE BREAKER LVL %d PTS %d HI %d",level,score,highscore);
     y2_text_sized(p,8,5,hud,th->accent,Y2_SMALL);
+    char track[40]; snprintf(track,sizeof(track),"NOW PLAYING: %s",level>=100?"FIRE BY 57":"ARCADE SYNTH");
+    y2_text_sized(p,480-y2_text_width(track,Y2_SMALL)-8,5,track,th->accent,Y2_SMALL);
     char lives_txt[24]; snprintf(lives_txt,sizeof(lives_txt),"BALLS:%d",lives);
-    y2_text_sized(p,472-y2_text_width(lives_txt,Y2_SMALL),5,lives_txt,0xF0F4F8,Y2_SMALL);
+    y2_text_sized(p,472-y2_text_width(lives_txt,Y2_SMALL),15,lives_txt,0xF0F4F8,Y2_SMALL);
     for (int i=0;i<MAX_TARGETS;i++) if (targets[i].alive) draw_bottle(p,targets[i].seg,targets[i].z,targets[i].color);
     for (int i=0;i<8;i++) {
         float a0=paddle_angle-.42f+.84f*i/8, a1=paddle_angle-.42f+.84f*(i+1)/8;
