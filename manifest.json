@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "tube-breaker-3d",
   "name": "Tube Breaker 3D",
-  "version": "1.3",
+  "version": "1.3.5",
   "api": 2,
   "role": "app",
   "exec": "tube-breaker-3d",
