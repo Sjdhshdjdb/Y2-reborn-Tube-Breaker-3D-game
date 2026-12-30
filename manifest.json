@@ -1,11 +1,11 @@
 {
   "schema": 1,
-  "id": "vortex-3d",
-  "name": "Vortex 3D",
-  "version": "1.0",
+  "id": "tube-breaker-3d",
+  "name": "Tube Breaker 3D",
+  "version": "1.2",
   "api": 2,
   "role": "app",
-  "exec": "vortex-3d",
-  "description": "Classic 3D tunnel brick and bottle breaker controlled by the click wheel.",
+  "exec": "tube-breaker-3d",
+  "description": "3D tunnel bottle breaker controlled by the click wheel.",
   "permissions": []
 }

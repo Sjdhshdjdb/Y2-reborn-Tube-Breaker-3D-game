@@ -1,4 +1,4 @@
-name: Build Y2 Vortex 3D
+name: Build Tube Breaker 3D
 
 on:
   push:
@@ -9,10 +9,10 @@ jobs:
   build-y2-app:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Vortex 3D
+      - name: Checkout Tube Breaker 3D
         uses: actions/checkout@v4
         with:
-          path: vortex-3d
+          path: tube-breaker-3d
 
       - name: Checkout Y2Linux SDK
         uses: actions/checkout@v4
@@ -28,11 +28,11 @@ jobs:
       - name: Check & Pack with y2app
         run: |
           export PATH="$PATH:$PWD/Y2Linux/sdk"
-          y2app check vortex-3d
-          y2app pack vortex-3d
+          y2app check tube-breaker-3d
+          y2app pack tube-breaker-3d
 
       - name: Upload Y2 App Package
         uses: actions/upload-artifact@v4
         with:
-          name: vortex-3d-y2-package
+          name: tube-breaker-3d-v1.2
           path: "**/*.zip"

@@ -13,8 +13,8 @@
 #define RINGS 3
 #define MAX_TARGETS (SEGMENTS * RINGS)
 #define CX 240.0f
-#define CY 190.0f
-#define R_NEAR 156.0f
+#define CY 192.0f
+#define R_NEAR 154.0f
 #define R_FAR 34.0f
 
 typedef struct {
@@ -33,13 +33,21 @@ typedef struct {
 
 static Target targets[MAX_TARGETS];
 static Ball ball;
-static float paddle_angle = (float)(M_PI * 0.5);
+static float paddle_angle = (float)(M_PI * 1.5);
 static int score = 0;
 static int highscore = 0;
 static int lives = 3;
 static int level = 1;
 static bool paused = false;
 static bool game_over = false;
+static bool level_clear = false;
+
+static void draw_centered_text(y2_program *p, int y, const char *text, uint32_t color, y2_size size) {
+    int w = y2_text_width(text, size);
+    int x = (480 - w) / 2;
+    if (x < 4) x = 4;
+    y2_text_sized(p, x, y, text, color, size);
+}
 
 static void load_highscore(y2_program *p) {
     size_t sz = 0;
@@ -57,15 +65,29 @@ static void save_highscore(y2_program *p) {
     if (len > 0) y2_save(p, "highscore.txt", buf, (size_t)len);
 }
 
+static int count_remaining_targets(void) {
+    int count = 0;
+    for (int i = 0; i < MAX_TARGETS; i++) {
+        if (targets[i].alive) count++;
+    }
+    return count;
+}
+
 static void init_level(void) {
-    static const uint32_t palette[4] = { 0xEF4444, 0x38BDF8, 0x22C55E, 0xF59E0B };
+    static const uint32_t ring_colors[RINGS] = { 0xEF4444, 0x38BDF8, 0x22C55E };
     int idx = 0;
     for (int r = 0; r < RINGS; r++) {
         for (int s = 0; s < SEGMENTS; s++) {
             targets[idx].seg = s;
-            targets[idx].z = 0.70f + r * 0.088f;
-            targets[idx].alive = ((s + r + level) % 2 == 0) || (r == 2);
-            targets[idx].color = palette[(r + level) % 4];
+            targets[idx].z = 0.68f + r * 0.095f;
+            if (level == 1) {
+                targets[idx].alive = (r == 0 && s % 2 == 0) || (r == 1 && s % 2 == 1);
+            } else if (level == 2) {
+                targets[idx].alive = ((s + r) % 2 == 0);
+            } else {
+                targets[idx].alive = true;
+            }
+            targets[idx].color = ring_colors[r];
             idx++;
         }
     }
@@ -73,9 +95,9 @@ static void init_level(void) {
 
 static void reset_ball(void) {
     ball.angle = paddle_angle;
-    ball.z = 0.13f;
-    ball.vz = 0.52f + (level - 1) * 0.05f;
-    ball.va = 1.05f;
+    ball.z = 0.14f;
+    ball.vz = 0.48f + (level - 1) * 0.04f;
+    ball.va = 0.95f;
 }
 
 static void reset_game(void) {
@@ -83,6 +105,7 @@ static void reset_game(void) {
     lives = 3;
     level = 1;
     game_over = false;
+    level_clear = false;
     paused = false;
     init_level();
     reset_ball();
@@ -106,7 +129,7 @@ static float angle_diff(float a, float b) {
 }
 
 static void update_game(y2_program *p, float dt) {
-    if (paused || game_over) return;
+    if (paused || game_over || level_clear) return;
 
     ball.z += ball.vz * dt;
     ball.angle = wrap_angle(ball.angle + ball.va * dt);
@@ -118,14 +141,11 @@ static void update_game(y2_program *p, float dt) {
 
     float seg_angle = (float)(2.0 * M_PI) / SEGMENTS;
     int ball_seg = (int)(ball.angle / seg_angle) % SEGMENTS;
-    int alive_count = 0;
 
     for (int i = 0; i < MAX_TARGETS; i++) {
         if (!targets[i].alive) continue;
-        alive_count++;
-        if (targets[i].seg == ball_seg && fabsf(ball.z - targets[i].z) < 0.052f) {
+        if (targets[i].seg == ball_seg && fabsf(ball.z - targets[i].z) < 0.042f) {
             targets[i].alive = false;
-            alive_count--;
             ball.vz = -ball.vz;
             score += 100;
             if (score > highscore) highscore = score;
@@ -133,10 +153,9 @@ static void update_game(y2_program *p, float dt) {
         }
     }
 
-    if (alive_count == 0) {
-        level++;
-        init_level();
-        reset_ball();
+    if (count_remaining_targets() == 0) {
+        level_clear = true;
+        save_highscore(p);
         return;
     }
 
@@ -145,12 +164,13 @@ static void update_game(y2_program *p, float dt) {
         if (fabsf(diff) <= 0.48f) {
             ball.z = 0.07f;
             ball.vz = fabsf(ball.vz);
-            ball.va += diff * 2.4f;
-            if (ball.va > 3.2f) ball.va = 3.2f;
-            if (ball.va < -3.2f) ball.va = -3.2f;
+            ball.va += diff * 2.2f;
+            if (ball.va > 3.0f) ball.va = 3.0f;
+            if (ball.va < -3.0f) ball.va = -3.0f;
         } else if (ball.z <= 0.0f) {
             lives--;
             if (lives <= 0) {
+                lives = 0;
                 game_over = true;
                 save_highscore(p);
             } else {
@@ -170,25 +190,22 @@ static void draw_bottle(y2_program *p, int seg, float z, uint32_t color) {
     float dx = cosf(mid_a), dy = sinf(mid_a);
     float px = -dy, py = dx;
 
-    float half_w = 10.0f * scale;
-    float body_len = 13.0f * scale;
-    float neck_len = 6.0f * scale;
+    float half_w = 8.5f * scale;
+    float body_len = 11.0f * scale;
+    float neck_len = 5.0f * scale;
 
-    /* Flaschenbauch */
     y2_line(p,
             bx - px * half_w, by - py * half_w,
             bx + px * half_w, by + py * half_w,
             body_len, color);
 
-    /* Flaschenhals zeigt in die Tunnelmitte */
     y2_line(p,
-            bx - dx * (body_len * 0.45f), by - dy * (body_len * 0.45f),
-            bx - dx * (body_len * 0.45f + neck_len), by - dy * (body_len * 0.45f + neck_len),
-            5.0f * scale, 0xE2E8F0);
+            bx - dx * (body_len * 0.42f), by - dy * (body_len * 0.42f),
+            bx - dx * (body_len * 0.42f + neck_len), by - dy * (body_len * 0.42f + neck_len),
+            4.2f * scale, 0xE2E8F0);
 }
 
 static void draw_frame(y2_program *p) {
-    /* Hintergrund */
     y2_fill(p, 0, 0, 480, 360, 0x040A14);
 
     /* Obere Y2 Statusleiste */
@@ -196,12 +213,13 @@ static void draw_frame(y2_program *p) {
     y2_fill(p, 0, 25, 480, 1, 0x1E3A5F);
 
     char hud[96];
-    snprintf(hud, sizeof(hud), "VORTEX 3D   LVL %d   PTS %d   HI %d", level, score, highscore);
+    snprintf(hud, sizeof(hud), "TUBE BREAKER  LVL %d  PTS %d  HI %d", level, score, highscore);
     y2_text_sized(p, 8, 5, hud, 0x38BDF8, Y2_SMALL);
 
     char balls_txt[24];
     snprintf(balls_txt, sizeof(balls_txt), "BALLS:%d", lives);
-    y2_text_sized(p, 405, 5, balls_txt, 0xF0F4F8, Y2_SMALL);
+    int bw = y2_text_width(balls_txt, Y2_SMALL);
+    y2_text_sized(p, 472 - bw, 5, balls_txt, 0xF0F4F8, Y2_SMALL);
 
     /* 3D-Tunnel-Linien */
     for (int s = 0; s < SEGMENTS; s++) {
@@ -225,7 +243,7 @@ static void draw_frame(y2_program *p) {
         }
     }
 
-    /* Rotes Click-Wheel-Paddle vorne auf dem äußeren Ring */
+    /* Rotes Click-Wheel-Paddle */
     const int arc_steps = 8;
     float arc_half = 0.42f;
     for (int i = 0; i < arc_steps; i++) {
@@ -245,15 +263,23 @@ static void draw_frame(y2_program *p) {
     if (br < 3.5f) br = 3.5f;
     y2_disc(p, bx, by, br, 0xFFFFFF);
 
-    /* Pause / Game Over Overlay */
-    if (paused || game_over) {
-        y2_shade(p, 90, 145, 300, 84, 0xCC0A192F);
+    /* Pixelgenau zentrierte Overlays für Game Over, Level Clear & Pause */
+    if (game_over || level_clear || paused) {
+        y2_shade(p, 40, 128, 400, 122, 0xE60A192F);
+        y2_line(p, 40, 128, 440, 128, 2.0f, 0x38BDF8);
+        y2_line(p, 40, 250, 440, 250, 2.0f, 0x38BDF8);
+
         if (game_over) {
-            y2_text_sized(p, 175, 160, "GAME OVER", 0xEF4444, Y2_LARGE);
-            y2_text_sized(p, 142, 196, "Press Select to restart", 0xF0F4F8, Y2_SMALL);
+            draw_centered_text(p, 146, "GAME OVER", 0xEF4444, Y2_LARGE);
+            draw_centered_text(p, 206, "Press Select to restart", 0xF0F4F8, Y2_SMALL);
+        } else if (level_clear) {
+            char msg[32];
+            snprintf(msg, sizeof(msg), "LEVEL %d CLEAR!", level);
+            draw_centered_text(p, 146, msg, 0x22C55E, Y2_LARGE);
+            draw_centered_text(p, 206, "Press Select for next level", 0xF0F4F8, Y2_SMALL);
         } else {
-            y2_text_sized(p, 198, 160, "PAUSED", 0x38BDF8, Y2_LARGE);
-            y2_text_sized(p, 152, 196, "Press Select to resume", 0xF0F4F8, Y2_SMALL);
+            draw_centered_text(p, 146, "PAUSED", 0x38BDF8, Y2_LARGE);
+            draw_centered_text(p, 206, "Press Select to resume", 0xF0F4F8, Y2_SMALL);
         }
     }
 
@@ -284,6 +310,11 @@ int main(void) {
             } else if (e.button == Y2_SELECT || e.button == Y2_PLAY) {
                 if (game_over) {
                     reset_game();
+                } else if (level_clear) {
+                    level++;
+                    level_clear = false;
+                    init_level();
+                    reset_ball();
                 } else {
                     paused = !paused;
                 }
