@@ -43,22 +43,20 @@ static y2_sound *snd = NULL;
 static bool sound_enabled = true;
 static int sfx_timer = 0;
 static float sfx_freq = 0.0f;
+static float lead_phase = 0.0f;
+static float bass_phase = 0.0f;
+static float sfx_phase = 0.0f;
 static uint64_t audio_sample_idx = 0;
-
-static const float custom_melody[] = {
-    /* BEGIN CUSTOM MELODY: replace this 0.0f with notes in Hz; use 0.0f for rests. */
-        349.23f, 0.0f,    415.30f, 466.16f, 523.25f, 523.25f, 466.16f, 415.30f,
-    349.23f, 0.0f,    311.13f, 349.23f, 415.30f, 0.0f,    0.0f,    0.0f,
-    523.25f, 0.0f,    622.25f, 698.46f, 622.25f, 523.25f, 466.16f, 415.30f,
-    466.16f, 523.25f, 415.30f, 349.23f, 349.23f, 0.0f,    0.0f,    0.0f
-    /* END CUSTOM MELODY */
-};
 
 static const LevelTheme *current_theme(int lvl) {
     return &THEMES[(lvl - 1) % NUM_THEMES];
 }
 static void trigger_sfx(float freq, int samples) { sfx_freq = freq; sfx_timer = samples; }
 static void close_audio(void) { if (snd) { y2_sound_close(snd); snd = NULL; } }
+static void advance_phase(float *phase, float freq) {
+    *phase += freq / SAMPLE_RATE;
+    if (*phase >= 1.0f) *phase -= 1.0f;
+}
 static void pump_audio(y2_program *p) {
     if (!sound_enabled || !y2_lit(p) || state == SCREEN_PAUSED) { close_audio(); return; }
     if (!snd) snd = y2_sound_open(p, SAMPLE_RATE, 2);
@@ -72,39 +70,60 @@ static void pump_audio(y2_program *p) {
         82.41f, 82.41f, 164.81f, 82.41f, 98.00f, 98.00f, 196.00f, 98.00f,
         110.00f, 110.00f, 220.00f, 110.00f, 123.47f, 123.47f, 246.94f, 123.47f
     };
-    int music_level = state == SCREEN_TITLE ? selected_start_level : level;
-    const int melody_steps = music_level >= 100
-        ? (int)(sizeof(custom_melody) / sizeof(custom_melody[0]))
-        : 16;
-    const float bpm = music_level >= 100 ? 124.0f : 132.0f;
-    const int samples_per_step = (int)((SAMPLE_RATE * 60.0f) / (bpm * 4.0f));
+    const int samples_per_step = (int)((SAMPLE_RATE * 60.0f) / (132.0f * 4.0f));
     int16_t buf[2048];
-    for (int i = 0; i < 1024; i++) {
-        uint64_t t = audio_sample_idx++;
-        int step = (int)((t / (uint64_t)samples_per_step) % (uint64_t)melody_steps);
-        float time_s = (float)t / SAMPLE_RATE;
-        float env = 1.0f - ((float)(t % (uint64_t)samples_per_step) / samples_per_step) * 0.45f;
-        float lead_freq = music_level >= 100 ? custom_melody[step] : lead_notes[step];
-        float bass_freq = bass_notes[step % 16];
-        if (music_level >= 100) bass_freq *= 0.5f;
-        float music = 0.0f;
-        if (lead_freq > 0.0f) {
-            float phase = fmodf(time_s * lead_freq, 1.0f);
-            music += (phase < 0.5f ? 1.0f : -1.0f) * 0.10f * env;
+    for (;;) {
+        int waiting = y2_sound_waiting(snd);
+        if (waiting < 0) { close_audio(); return; }
+        if (waiting >= 2646) return;
+
+        int frames = 2646 - waiting;
+        if (frames > 1024) frames = 1024;
+        float render_lead_phase = lead_phase;
+        float render_bass_phase = bass_phase;
+        float render_sfx_phase = sfx_phase;
+        int render_sfx_timer = sfx_timer;
+        for (int i = 0; i < frames; i++) {
+            uint64_t t = audio_sample_idx + (uint64_t)i;
+            int step = (int)((t / (uint64_t)samples_per_step) % 16);
+            float env = 1.0f - ((float)(t % (uint64_t)samples_per_step) / samples_per_step) * 0.45f;
+            float lead_freq = lead_notes[step];
+            float bass_freq = bass_notes[step];
+            float music = 0.0f;
+            if (lead_freq > 0.0f) {
+                music += (render_lead_phase < 0.5f ? 1.0f : -1.0f) * 0.10f * env;
+                advance_phase(&render_lead_phase, lead_freq);
+            }
+            music += sinf(2.0f * (float)M_PI * render_bass_phase) * 0.10f;
+            advance_phase(&render_bass_phase, bass_freq);
+            float sfx = 0.0f;
+            if (render_sfx_timer > 0) {
+                sfx = (render_sfx_phase < 0.5f ? 1.0f : -1.0f) * 0.18f;
+                advance_phase(&render_sfx_phase, sfx_freq);
+                render_sfx_timer--;
+            }
+            float sample = music + sfx;
+            if (sample > 0.95f) sample = 0.95f;
+            if (sample < -0.95f) sample = -0.95f;
+            buf[i * 2] = buf[i * 2 + 1] = (int16_t)(sample * 16000.0f);
         }
-        music += sinf(2.0f * (float)M_PI * bass_freq * time_s) * 0.10f;
-        float sfx = 0.0f;
-        if (sfx_timer > 0) {
-            float phase = fmodf(time_s * sfx_freq, 1.0f);
-            sfx = (phase < 0.5f ? 1.0f : -1.0f) * 0.18f;
-            sfx_timer--;
+        int written = y2_sound_write(snd, buf, frames);
+        if (written < 0) { close_audio(); return; }
+        if (written == 0) return;
+
+        for (int i = 0; i < written; i++) {
+            uint64_t t = audio_sample_idx + (uint64_t)i;
+            int step = (int)((t / (uint64_t)samples_per_step) % 16);
+            float lead_freq = lead_notes[step];
+            if (lead_freq > 0.0f) advance_phase(&lead_phase, lead_freq);
+            advance_phase(&bass_phase, bass_notes[step]);
+            if (sfx_timer > 0) {
+                advance_phase(&sfx_phase, sfx_freq);
+                sfx_timer--;
+            }
         }
-        float sample = music + sfx;
-        if (sample > 0.95f) sample = 0.95f;
-        if (sample < -0.95f) sample = -0.95f;
-        buf[i * 2] = buf[i * 2 + 1] = (int16_t)(sample * 16000.0f);
+        audio_sample_idx += (uint64_t)written;
     }
-    if (y2_sound_write(snd, buf, 1024) < 0) close_audio();
 }
 static void draw_centered_text(y2_program *p, int y, const char *text, uint32_t color, y2_size size) {
     int x = (480 - y2_text_width(text, size)) / 2;
@@ -207,7 +226,7 @@ static void draw_tunnel_bg(y2_program *p, const LevelTheme *th) {
 static void draw_title_screen(y2_program *p) {
     const LevelTheme *th=current_theme(selected_start_level); draw_tunnel_bg(p,th);
     y2_shade(p,36,48,408,250,0xDD08101E); y2_line(p,36,48,444,48,2,th->accent); y2_line(p,36,298,444,298,2,th->accent);
-    draw_centered_text(p,68,"TUBE BREAKER 3D",th->accent,Y2_LARGE);
+    draw_centered_text(p,68,"TUBE BREAKER 3D",th->accent,Y2_NORMAL);
     char buf[80]; snprintf(buf,sizeof(buf),"HIGHSCORE: %d",highscore); draw_centered_text(p,114,buf,0xCBD5E1,Y2_SMALL);
     snprintf(buf,sizeof(buf),"< START LEVEL %d (%s) >",selected_start_level,th->name); draw_centered_text(p,160,buf,0xFFFFFF,Y2_NORMAL);
     draw_centered_text(p,194,"Wheel: Level | Next/Prev: +/-10",0x94A3B8,Y2_SMALL);
@@ -221,7 +240,7 @@ static void draw_frame(y2_program *p) {
     char hud[96]; snprintf(hud,sizeof(hud),"TUBE BREAKER LVL %d PTS %d HI %d",level,score,highscore);
     y2_text_sized(p,8,5,hud,th->accent,Y2_SMALL);
     char lives_txt[24]; snprintf(lives_txt,sizeof(lives_txt),"BALLS:%d",lives);
-    y2_text_sized(p,472-y2_text_width(lives_txt,Y2_SMALL),15,lives_txt,0xF0F4F8,Y2_SMALL);
+    y2_text_sized(p,472-y2_text_width(lives_txt,Y2_SMALL),5,lives_txt,0xF0F4F8,Y2_SMALL);
     for (int i=0;i<MAX_TARGETS;i++) if (targets[i].alive) draw_bottle(p,targets[i].seg,targets[i].z,targets[i].color);
     for (int i=0;i<8;i++) {
         float a0=paddle_angle-.42f+.84f*i/8, a1=paddle_angle-.42f+.84f*(i+1)/8;
@@ -240,32 +259,53 @@ static void draw_frame(y2_program *p) {
 int main(void) {
     y2_program *p=y2_open(); if (!p) return 1;
     load_highscore(p); draw_frame(p); int64_t last_ms=y2_ms();
+    bool quit = false;
     for (;;) {
-        y2_event e=y2_wait(p,y2_lit(p)?16:-1); if (e.kind==Y2_END) break;
-        if (e.kind==Y2_PRESSED) {
-            if (state==SCREEN_TITLE) {
-                if (e.button==Y2_BACK) break;
-                else if (e.button==Y2_WHEEL_ON && selected_start_level<MAX_LEVEL) selected_start_level++;
-                else if (e.button==Y2_WHEEL_BACK && selected_start_level>1) selected_start_level--;
-                else if (e.button==Y2_NEXT) { selected_start_level+=10; if(selected_start_level>MAX_LEVEL) selected_start_level=MAX_LEVEL; }
-                else if (e.button==Y2_PREVIOUS) { selected_start_level-=10; if(selected_start_level<1) selected_start_level=1; }
-                else if (e.button==Y2_PLAY) { sound_enabled=!sound_enabled; if(!sound_enabled) close_audio(); }
-                else if (e.button==Y2_SELECT) start_at_level(selected_start_level);
-            } else if (e.button==Y2_BACK) {
-                if(state==SCREEN_PLAYING) state=SCREEN_PAUSED;
-                else { selected_start_level=level; state=SCREEN_TITLE; close_audio(); }
-            } else if ((e.button==Y2_WHEEL_ON || e.button==Y2_NEXT) && state==SCREEN_PLAYING) paddle_angle=wrap_angle(paddle_angle+.19f);
-            else if ((e.button==Y2_WHEEL_BACK || e.button==Y2_PREVIOUS) && state==SCREEN_PLAYING) paddle_angle=wrap_angle(paddle_angle-.19f);
-            else if (e.button==Y2_SELECT || e.button==Y2_PLAY) {
-                if(state==SCREEN_GAME_OVER) start_at_level(level);
-                else if(state==SCREEN_LEVEL_CLEAR) { level++; if(level>MAX_LEVEL) level=MAX_LEVEL; state=SCREEN_PLAYING; init_level(); reset_ball(); }
-                else if(state==SCREEN_PAUSED) state=SCREEN_PLAYING;
-                else state=SCREEN_PAUSED;
-            }
+        y2_event e=y2_wait(p,(!y2_lit(p) || state==SCREEN_PAUSED)?-1:16);
+        bool button_seen = false;
+        bool redraw_seen = e.kind==Y2_REDRAW;
+        for (;;) {
+            if (e.kind==Y2_END) { quit=true; break; }
+            if (e.kind==Y2_PRESSED) {
+                button_seen=true;
+                if (state==SCREEN_TITLE) {
+                    if (e.button==Y2_BACK) { quit=true; break; }
+                    else if (e.button==Y2_WHEEL_ON && selected_start_level<MAX_LEVEL) selected_start_level++;
+                    else if (e.button==Y2_WHEEL_BACK && selected_start_level>1) selected_start_level--;
+                    else if (e.button==Y2_NEXT) { selected_start_level+=10; if(selected_start_level>MAX_LEVEL) selected_start_level=MAX_LEVEL; }
+                    else if (e.button==Y2_PREVIOUS) { selected_start_level-=10; if(selected_start_level<1) selected_start_level=1; }
+                    else if (e.button==Y2_PLAY) { sound_enabled=!sound_enabled; if(!sound_enabled) close_audio(); }
+                    else if (e.button==Y2_SELECT) start_at_level(selected_start_level);
+                } else if (e.button==Y2_BACK) {
+                    if(state==SCREEN_PLAYING) state=SCREEN_PAUSED;
+                    else { selected_start_level=level; state=SCREEN_TITLE; close_audio(); }
+                } else if ((e.button==Y2_WHEEL_ON || e.button==Y2_NEXT) && state==SCREEN_PLAYING) paddle_angle=wrap_angle(paddle_angle+.19f);
+                else if ((e.button==Y2_WHEEL_BACK || e.button==Y2_PREVIOUS) && state==SCREEN_PLAYING) paddle_angle=wrap_angle(paddle_angle-.19f);
+                else if (e.button==Y2_SELECT || e.button==Y2_PLAY) {
+                    if(state==SCREEN_GAME_OVER) start_at_level(level);
+                    else if(state==SCREEN_LEVEL_CLEAR) { level++; if(level>MAX_LEVEL) level=MAX_LEVEL; state=SCREEN_PLAYING; init_level(); reset_ball(); }
+                    else if(state==SCREEN_PAUSED) state=SCREEN_PLAYING;
+                    else state=SCREEN_PAUSED;
+                }
+            } else if (e.kind==Y2_REDRAW) redraw_seen=true;
+            e=y2_wait(p,0);
+            if (e.kind==Y2_NOTHING) break;
         }
-        if(e.kind==Y2_NOTHING || e.kind==Y2_REDRAW) {
+        if (quit) break;
+        if (!y2_lit(p)) {
+            if (state==SCREEN_PLAYING) state=SCREEN_PAUSED;
+            close_audio();
+            last_ms=y2_ms();
+            continue;
+        }
+        if (state==SCREEN_PAUSED) {
+            if (button_seen) draw_frame(p);
+        } else if (state==SCREEN_TITLE) {
+            pump_audio(p);
+            if (button_seen || redraw_seen) draw_frame(p);
+        } else {
             int64_t now=y2_ms(); float dt=(float)(now-last_ms)/1000.0f; if(dt>.05f) dt=.05f; last_ms=now;
-            if(y2_lit(p)) { pump_audio(p); update_game(p,dt); draw_frame(p); } else close_audio();
+            pump_audio(p); update_game(p,dt); draw_frame(p);
         }
     }
     close_audio(); save_highscore(p); y2_close(p); return 0;
