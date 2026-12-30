@@ -35,4 +35,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: vortex-3d-y2-package
-          path: "*.zip"
+          path: "**/*.zip"
