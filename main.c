@@ -41,6 +41,7 @@ static float paddle_angle = (float)(M_PI * 1.5);
 static int selected_start_level = 1, score = 0, highscore = 0, lives = 3, level = 1;
 static y2_sound *snd = NULL;
 static bool sound_enabled = true;
+static int volume_percent = -1;
 static int sfx_timer = 0;
 static float sfx_freq = 0.0f;
 static float lead_phase = 0.0f;
@@ -56,6 +57,10 @@ static void close_audio(void) { if (snd) { y2_sound_close(snd); snd = NULL; } }
 static void advance_phase(float *phase, float freq) {
     *phase += freq / SAMPLE_RATE;
     if (*phase >= 1.0f) *phase -= 1.0f;
+}
+static void change_volume(y2_program *p, int steps) {
+    int current = y2_volume(p, steps);
+    if (current >= 0) volume_percent = current;
 }
 static void pump_audio(y2_program *p) {
     if (!sound_enabled || !y2_lit(p) || state == SCREEN_PAUSED) { close_audio(); return; }
@@ -105,7 +110,7 @@ static void pump_audio(y2_program *p) {
             float sample = music + sfx;
             if (sample > 0.95f) sample = 0.95f;
             if (sample < -0.95f) sample = -0.95f;
-            buf[i * 2] = buf[i * 2 + 1] = (int16_t)(sample * 16000.0f);
+            buf[i * 2] = buf[i * 2 + 1] = (int16_t)(sample * 32000.0f);
         }
         int written = y2_sound_write(snd, buf, frames);
         if (written < 0) { close_audio(); return; }
@@ -230,7 +235,10 @@ static void draw_title_screen(y2_program *p) {
     char buf[80]; snprintf(buf,sizeof(buf),"HIGHSCORE: %d",highscore); draw_centered_text(p,114,buf,0xCBD5E1,Y2_SMALL);
     snprintf(buf,sizeof(buf),"< START LEVEL %d (%s) >",selected_start_level,th->name); draw_centered_text(p,160,buf,0xFFFFFF,Y2_NORMAL);
     draw_centered_text(p,194,"Wheel: Level | Next/Prev: +/-10",0x94A3B8,Y2_SMALL);
-    snprintf(buf,sizeof(buf),"Play/Pause: Sound %s",sound_enabled?"ON":"OFF"); draw_centered_text(p,224,buf,0x94A3B8,Y2_SMALL);
+    if (volume_percent >= 0) snprintf(buf,sizeof(buf),"Sound %s | Volume %d%%",sound_enabled?"ON":"OFF",volume_percent);
+    else snprintf(buf,sizeof(buf),"Sound %s | Volume unavailable",sound_enabled?"ON":"OFF");
+    draw_centered_text(p,224,buf,0x94A3B8,Y2_SMALL);
+    draw_centered_text(p,242,"Volume - / +: quieter / louder",0x94A3B8,Y2_SMALL);
     draw_centered_text(p,258,"Press Select to Start",th->accent,Y2_NORMAL); y2_present(p);
 }
 static void draw_frame(y2_program *p) {
@@ -241,6 +249,10 @@ static void draw_frame(y2_program *p) {
     y2_text_sized(p,8,5,hud,th->accent,Y2_SMALL);
     char lives_txt[24]; snprintf(lives_txt,sizeof(lives_txt),"BALLS:%d",lives);
     y2_text_sized(p,472-y2_text_width(lives_txt,Y2_SMALL),5,lives_txt,0xF0F4F8,Y2_SMALL);
+    if (volume_percent >= 0) {
+        char volume_txt[24]; snprintf(volume_txt,sizeof(volume_txt),"VOL:%d%%",volume_percent);
+        y2_text_sized(p,8,28,volume_txt,0xCBD5E1,Y2_SMALL);
+    }
     for (int i=0;i<MAX_TARGETS;i++) if (targets[i].alive) draw_bottle(p,targets[i].seg,targets[i].z,targets[i].color);
     for (int i=0;i<8;i++) {
         float a0=paddle_angle-.42f+.84f*i/8, a1=paddle_angle-.42f+.84f*(i+1)/8;
@@ -258,6 +270,7 @@ static void draw_frame(y2_program *p) {
 }
 int main(void) {
     y2_program *p=y2_open(); if (!p) return 1;
+    volume_percent=y2_volume(p,0);
     load_highscore(p); draw_frame(p); int64_t last_ms=y2_ms();
     bool quit = false;
     for (;;) {
@@ -268,7 +281,9 @@ int main(void) {
             if (e.kind==Y2_END) { quit=true; break; }
             if (e.kind==Y2_PRESSED) {
                 button_seen=true;
-                if (state==SCREEN_TITLE) {
+                if (e.button==Y2_VOLUME_DOWN) change_volume(p,-5);
+                else if (e.button==Y2_VOLUME_UP) change_volume(p,5);
+                else if (state==SCREEN_TITLE) {
                     if (e.button==Y2_BACK) { quit=true; break; }
                     else if (e.button==Y2_WHEEL_ON && selected_start_level<MAX_LEVEL) selected_start_level++;
                     else if (e.button==Y2_WHEEL_BACK && selected_start_level>1) selected_start_level--;
