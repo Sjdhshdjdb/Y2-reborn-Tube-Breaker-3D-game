@@ -47,7 +47,10 @@ static uint64_t audio_sample_idx = 0;
 
 static const float custom_melody[] = {
     /* BEGIN CUSTOM MELODY: replace this 0.0f with notes in Hz; use 0.0f for rests. */
-    0.0f
+        349.23f, 0.0f,    415.30f, 466.16f, 523.25f, 523.25f, 466.16f, 415.30f,
+    349.23f, 0.0f,    311.13f, 349.23f, 415.30f, 0.0f,    0.0f,    0.0f,
+    523.25f, 0.0f,    622.25f, 698.46f, 622.25f, 523.25f, 466.16f, 415.30f,
+    466.16f, 523.25f, 415.30f, 349.23f, 349.23f, 0.0f,    0.0f,    0.0f
     /* END CUSTOM MELODY */
 };
 
