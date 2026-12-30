@@ -1,0 +1,38 @@
+name: Build Y2 Vortex 3D
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-y2-app:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Vortex 3D
+        uses: actions/checkout@v4
+        with:
+          path: vortex-3d
+
+      - name: Checkout Y2Linux SDK
+        uses: actions/checkout@v4
+        with:
+          repository: SchulzCode/Y2Linux
+          path: Y2Linux
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3 gcc libsdl2-dev pkg-config gcc-arm-linux-gnueabihf
+
+      - name: Check & Pack with y2app
+        run: |
+          export PATH="$PATH:$PWD/Y2Linux/sdk"
+          y2app check vortex-3d
+          y2app pack vortex-3d
+
+      - name: Upload Y2 App Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: vortex-3d-y2-package
+          path: "*.zip"
