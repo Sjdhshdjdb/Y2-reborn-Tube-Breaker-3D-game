@@ -44,6 +44,9 @@ static bool sound_enabled = true;
 static int sfx_timer = 0;
 static float sfx_freq = 0.0f;
 static uint64_t audio_sample_idx = 0;
+static int16_t audio_pending[2048];
+static int audio_pending_offset = 0;
+static int audio_pending_frames = 0;
 
 static const float custom_melody[] = {
     /* BEGIN CUSTOM MELODY: replace this 0.0f with notes in Hz; use 0.0f for rests. */
@@ -58,7 +61,11 @@ static const LevelTheme *current_theme(int lvl) {
     return &THEMES[(lvl - 1) % NUM_THEMES];
 }
 static void trigger_sfx(float freq, int samples) { sfx_freq = freq; sfx_timer = samples; }
-static void close_audio(void) { if (snd) { y2_sound_close(snd); snd = NULL; } }
+static void close_audio(void) {
+    if (snd) { y2_sound_close(snd); snd = NULL; }
+    audio_pending_offset = 0;
+    audio_pending_frames = 0;
+}
 static void pump_audio(y2_program *p) {
     if (!sound_enabled || !y2_lit(p) || state == SCREEN_PAUSED) { close_audio(); return; }
     if (!snd) snd = y2_sound_open(p, SAMPLE_RATE, 2);
@@ -78,33 +85,47 @@ static void pump_audio(y2_program *p) {
         : 16;
     const float bpm = music_level >= 100 ? 124.0f : 132.0f;
     const int samples_per_step = (int)((SAMPLE_RATE * 60.0f) / (bpm * 4.0f));
-    int16_t buf[2048];
-    for (int i = 0; i < 1024; i++) {
-        uint64_t t = audio_sample_idx++;
-        int step = (int)((t / (uint64_t)samples_per_step) % (uint64_t)melody_steps);
-        float time_s = (float)t / SAMPLE_RATE;
-        float env = 1.0f - ((float)(t % (uint64_t)samples_per_step) / samples_per_step) * 0.45f;
-        float lead_freq = music_level >= 100 ? custom_melody[step] : lead_notes[step];
-        float bass_freq = bass_notes[step % 16];
-        if (music_level >= 100) bass_freq *= 0.5f;
-        float music = 0.0f;
-        if (lead_freq > 0.0f) {
-            float phase = fmodf(time_s * lead_freq, 1.0f);
-            music += (phase < 0.5f ? 1.0f : -1.0f) * 0.10f * env;
+    for (int batch = 0; batch < 4; batch++) {
+        int waiting = y2_sound_waiting(snd);
+        if (waiting < 0) { close_audio(); return; }
+        if (waiting >= SAMPLE_RATE * 6 / 100) return;
+
+        if (audio_pending_frames == 0) {
+            audio_pending_offset = 0;
+            audio_pending_frames = 1024;
+            for (int i = 0; i < audio_pending_frames; i++) {
+                uint64_t t = audio_sample_idx++;
+                int step = (int)((t / (uint64_t)samples_per_step) % (uint64_t)melody_steps);
+                float time_s = (float)t / SAMPLE_RATE;
+                float env = 1.0f - ((float)(t % (uint64_t)samples_per_step) / samples_per_step) * 0.45f;
+                float lead_freq = music_level >= 100 ? custom_melody[step] : lead_notes[step];
+                float bass_freq = bass_notes[step % 16];
+                if (music_level >= 100) bass_freq *= 0.5f;
+                float music = 0.0f;
+                if (lead_freq > 0.0f) {
+                    float phase = fmodf(time_s * lead_freq, 1.0f);
+                    music += (phase < 0.5f ? 1.0f : -1.0f) * 0.10f * env;
+                }
+                music += sinf(2.0f * (float)M_PI * bass_freq * time_s) * 0.10f;
+                float sfx = 0.0f;
+                if (sfx_timer > 0) {
+                    float phase = fmodf(time_s * sfx_freq, 1.0f);
+                    sfx = (phase < 0.5f ? 1.0f : -1.0f) * 0.18f;
+                    sfx_timer--;
+                }
+                float sample = music + sfx;
+                if (sample > 0.95f) sample = 0.95f;
+                if (sample < -0.95f) sample = -0.95f;
+                audio_pending[i * 2] = audio_pending[i * 2 + 1] = (int16_t)(sample * 16000.0f);
+            }
         }
-        music += sinf(2.0f * (float)M_PI * bass_freq * time_s) * 0.10f;
-        float sfx = 0.0f;
-        if (sfx_timer > 0) {
-            float phase = fmodf(time_s * sfx_freq, 1.0f);
-            sfx = (phase < 0.5f ? 1.0f : -1.0f) * 0.18f;
-            sfx_timer--;
-        }
-        float sample = music + sfx;
-        if (sample > 0.95f) sample = 0.95f;
-        if (sample < -0.95f) sample = -0.95f;
-        buf[i * 2] = buf[i * 2 + 1] = (int16_t)(sample * 16000.0f);
+
+        int wrote = y2_sound_write(snd, audio_pending + audio_pending_offset * 2, audio_pending_frames);
+        if (wrote < 0) { close_audio(); return; }
+        if (wrote == 0) return;
+        audio_pending_offset += wrote;
+        audio_pending_frames -= wrote;
     }
-    if (y2_sound_write(snd, buf, 1024) < 0) close_audio();
 }
 static void draw_centered_text(y2_program *p, int y, const char *text, uint32_t color, y2_size size) {
     int x = (480 - y2_text_width(text, size)) / 2;
@@ -212,8 +233,6 @@ static void draw_title_screen(y2_program *p) {
     snprintf(buf,sizeof(buf),"< START LEVEL %d (%s) >",selected_start_level,th->name); draw_centered_text(p,160,buf,0xFFFFFF,Y2_NORMAL);
     draw_centered_text(p,194,"Wheel: Level | Next/Prev: +/-10",0x94A3B8,Y2_SMALL);
     snprintf(buf,sizeof(buf),"Play/Pause: Sound %s",sound_enabled?"ON":"OFF"); draw_centered_text(p,224,buf,0x94A3B8,Y2_SMALL);
-    snprintf(buf,sizeof(buf),"NOW PLAYING: %s",selected_start_level>=100?"FIRE BY 57":"ARCADE SYNTH");
-    y2_text_sized(p,480-y2_text_width(buf,Y2_SMALL)-8,8,buf,th->accent,Y2_SMALL);
     draw_centered_text(p,258,"Press Select to Start",th->accent,Y2_NORMAL); y2_present(p);
 }
 static void draw_frame(y2_program *p) {
@@ -222,10 +241,8 @@ static void draw_frame(y2_program *p) {
     y2_fill(p,0,0,480,26,th->bar); y2_fill(p,0,25,480,1,th->accent);
     char hud[96]; snprintf(hud,sizeof(hud),"TUBE BREAKER LVL %d PTS %d HI %d",level,score,highscore);
     y2_text_sized(p,8,5,hud,th->accent,Y2_SMALL);
-    char track[40]; snprintf(track,sizeof(track),"NOW PLAYING: %s",level>=100?"FIRE BY 57":"ARCADE SYNTH");
-    y2_text_sized(p,480-y2_text_width(track,Y2_SMALL)-8,5,track,th->accent,Y2_SMALL);
     char lives_txt[24]; snprintf(lives_txt,sizeof(lives_txt),"BALLS:%d",lives);
-    y2_text_sized(p,472-y2_text_width(lives_txt,Y2_SMALL),15,lives_txt,0xF0F4F8,Y2_SMALL);
+    y2_text_sized(p,472-y2_text_width(lives_txt,Y2_SMALL),5,lives_txt,0xF0F4F8,Y2_SMALL);
     for (int i=0;i<MAX_TARGETS;i++) if (targets[i].alive) draw_bottle(p,targets[i].seg,targets[i].z,targets[i].color);
     for (int i=0;i<8;i++) {
         float a0=paddle_angle-.42f+.84f*i/8, a1=paddle_angle-.42f+.84f*(i+1)/8;
