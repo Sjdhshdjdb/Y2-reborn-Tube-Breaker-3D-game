@@ -45,6 +45,12 @@ static int sfx_timer = 0;
 static float sfx_freq = 0.0f;
 static uint64_t audio_sample_idx = 0;
 
+static const float custom_melody[] = {
+    /* BEGIN CUSTOM MELODY: replace this 0.0f with notes in Hz; use 0.0f for rests. */
+    0.0f
+    /* END CUSTOM MELODY */
+};
+
 static const LevelTheme *current_theme(int lvl) {
     return &THEMES[(lvl - 1) % NUM_THEMES];
 }
@@ -64,20 +70,20 @@ static void pump_audio(y2_program *p) {
         110.00f, 110.00f, 220.00f, 110.00f, 123.47f, 123.47f, 246.94f, 123.47f
     };
     int music_level = state == SCREEN_TITLE ? selected_start_level : level;
+    const int melody_steps = music_level >= 100
+        ? (int)(sizeof(custom_melody) / sizeof(custom_melody[0]))
+        : 16;
     const float bpm = music_level >= 100 ? 124.0f : 132.0f;
     const int samples_per_step = (int)((SAMPLE_RATE * 60.0f) / (bpm * 4.0f));
     int16_t buf[2048];
     for (int i = 0; i < 1024; i++) {
         uint64_t t = audio_sample_idx++;
-        int step = (int)((t / (uint64_t)samples_per_step) % 16);
+        int step = (int)((t / (uint64_t)samples_per_step) % (uint64_t)melody_steps);
         float time_s = (float)t / SAMPLE_RATE;
         float env = 1.0f - ((float)(t % (uint64_t)samples_per_step) / samples_per_step) * 0.45f;
-        float lead_freq = lead_notes[step];
-        float bass_freq = bass_notes[step];
-        if (music_level >= 100) {
-            if (lead_freq > 0.0f) lead_freq *= 1.5f;
-            bass_freq *= 0.5f;
-        }
+        float lead_freq = music_level >= 100 ? custom_melody[step] : lead_notes[step];
+        float bass_freq = bass_notes[step % 16];
+        if (music_level >= 100) bass_freq *= 0.5f;
         float music = 0.0f;
         if (lead_freq > 0.0f) {
             float phase = fmodf(time_s * lead_freq, 1.0f);
